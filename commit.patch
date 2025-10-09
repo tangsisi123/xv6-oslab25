@@ -1,0 +1,184 @@
+diff --git a/Makefile b/Makefile
+index 323d089..dfd49cb 100644
+--- a/Makefile
++++ b/Makefile
+@@ -157,6 +157,9 @@ UPROGS=\
+ 	$U/_grind\
+ 	$U/_wc\
+ 	$U/_zombie\
++	$U/_sleep\
++	$U/_pingpong\
++	$U/_find\
+ 
+ ifeq ($(LAB),syscall)
+ UPROGS += \
+diff --git a/user/find.c b/user/find.c
+new file mode 100644
+index 0000000..9490cfd
+--- /dev/null
++++ b/user/find.c
+@@ -0,0 +1,67 @@
++// user/find.c
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++#include "kernel/fs.h"
++#include "kernel/fcntl.h"
++
++static char *basename(char *path) {
++  char *p;
++  for (p = path + strlen(path); p >= path && *p != '/'; --p) ;
++  return p + 1;
++}
++
++static void find(char *path, char *name) {
++  int fd;
++  struct stat st;
++  struct dirent de;
++
++  if ((fd = open(path, O_RDONLY)) < 0) {
++    fprintf(2, "find: cannot open %s\n", path);
++    return;
++  }
++  if (fstat(fd, &st) < 0) {
++    fprintf(2, "find: cannot stat %s\n", path);
++    close(fd);
++    return;
++  }
++
++  // 关键修复：当前路径（文件或目录）先做一次名字匹配
++  if (strcmp(basename(path), name) == 0) {
++    printf("%s\n", path);
++  }
++
++  if (st.type == T_DIR) {
++    char buf[512], *p;
++    if (strlen(path) + 1 + DIRSIZ + 1 > sizeof(buf)) {
++      printf("find: path too long\n");
++      close(fd);
++      return;
++    }
++    strcpy(buf, path);
++    p = buf + strlen(buf);
++    *p++ = '/';
++
++    while (read(fd, &de, sizeof(de)) == sizeof(de)) {
++      if (de.inum == 0) continue;
++      if (strcmp(de.name, ".") == 0 || strcmp(de.name, "..") == 0) continue;
++      memmove(p, de.name, DIRSIZ);
++      p[DIRSIZ] = 0;
++      // 让下一层自己 stat/self-match，少一次分支判断
++      find(buf, name);
++    }
++  }
++
++  close(fd);
++}
++
++int main(int argc, char *argv[]) {
++  if (argc != 3) {
++    fprintf(2, "Usage: find <path> <name>\n");
++    exit(1);
++  }
++  find(argv[1], argv[2]);
++  exit(0);
++}
++
++
+diff --git a/user/pingpong.c b/user/pingpong.c
+new file mode 100644
+index 0000000..bf3c8e0
+--- /dev/null
++++ b/user/pingpong.c
+@@ -0,0 +1,66 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++int
++main(void)
++{
++  int p2c[2]; // parent -> child
++  int c2p[2]; // child  -> parent
++  if (pipe(p2c) < 0 || pipe(c2p) < 0) {
++    fprintf(2, "pingpong: pipe failed\n");
++    exit(1);
++  }
++
++  int child = fork();
++  if (child < 0) {
++    fprintf(2, "pingpong: fork failed\n");
++    exit(1);
++  }
++
++  if (child == 0) {
++    // ---- child ----
++    close(p2c[1]); // close write end of p->c
++    close(c2p[0]); // close read  end of c->p
++
++    int parent_pid;
++    if (read(p2c[0], &parent_pid, sizeof(parent_pid)) != sizeof(parent_pid)) {
++      fprintf(2, "child: read failed\n");
++      exit(1);
++    }
++    printf("%d: received ping from pid %d\n", getpid(), parent_pid);
++
++    int mypid = getpid();
++    if (write(c2p[1], &mypid, sizeof(mypid)) != sizeof(mypid)) {
++      fprintf(2, "child: write failed\n");
++      exit(1);
++    }
++
++    close(p2c[0]);
++    close(c2p[1]);
++    exit(0);
++  } else {
++    // ---- parent ----
++    close(p2c[0]); // close read  end of p->c
++    close(c2p[1]); // close write end of c->p
++
++    int mypid = getpid();
++    if (write(p2c[1], &mypid, sizeof(mypid)) != sizeof(mypid)) {
++      fprintf(2, "parent: write failed\n");
++      exit(1);
++    }
++
++    int child_pid;
++    if (read(c2p[0], &child_pid, sizeof(child_pid)) != sizeof(child_pid)) {
++      fprintf(2, "parent: read failed\n");
++      exit(1);
++    }
++    printf("%d: received pong from pid %d\n", getpid(), child_pid);
++
++    close(p2c[1]);
++    close(c2p[0]);
++    // 不使用 wait()，直接退出
++    exit(0);
++  }
++}
++
+diff --git a/user/sleep.c b/user/sleep.c
+index db812c4..9ab4490 100644
+--- a/user/sleep.c
++++ b/user/sleep.c
+@@ -1 +1,18 @@
+-please change it!
+\ No newline at end of file
++#include "kernel/types.h"
++#include "user/user.h"
++
++int
++main(int argc, char *argv[])
++{
++  if(argc < 2){
++    //错误提示
++    fprintf(2, "Usage: sleep <ticks>\n");
++    exit(1);
++  }
++
++  int ticks = atoi(argv[1]); 
++  sleep(ticks);              
++  printf("nothing happens for a little while\n");
++  exit(0);
++}
++
