@@ -244,6 +244,11 @@ int fork(void) {
   np->sz = p->sz;
 
   np->parent = p;
+  
+  // --- inherit trace mask from parent ---
+  np->mask = p->mask;     // <<< 就加这一行
+  // --------------------------------------
+
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -597,6 +602,20 @@ int either_copyin(void *dst, int user_src, uint64 src, uint64 len) {
     memmove(dst, (char *)src, len);
     return 0;
   }
+}
+
+int
+unused_proc_count(void)
+{
+  int c = 0;
+  struct proc *p;
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state == UNUSED)
+      c++;
+    release(&p->lock);
+  }
+  return c;
 }
 
 // Print a process listing to console.  For debugging.

@@ -4,6 +4,7 @@
 
 struct stat;
 struct rtcdate;
+struct sysinfo;
 
 // system calls
 int fork(void);
@@ -28,6 +29,9 @@ char* sbrk(int);
 int sleep(int);
 int uptime(void);
 int rename(const char*);
+int trace(int mask);
+int sysinfo(struct sysinfo *);
+
 
 // ulib.c
 int stat(const char*, struct stat*);

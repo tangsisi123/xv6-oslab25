@@ -6,6 +6,8 @@
 #include "memlayout.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "sysinfo.h"
+
 
 uint64 sys_exit(void) {
   int n;
@@ -79,5 +81,30 @@ uint64 sys_rename(void) {
   struct proc *p = myproc();
   memmove(p->name, name, len);
   p->name[len] = '\0';
+  return 0;
+}
+
+uint64 sys_trace(void)
+{
+  int m;
+  if(argint(0, &m) < 0)   // 取第 0 个整型参数
+    return -1;
+  myproc()->mask = m;     // 记录到当前进程
+  return 0;
+}
+
+
+uint64 sys_sysinfo(void)
+{
+  uint64 uaddr;            
+  if(argaddr(0, &uaddr) < 0)
+    return -1;
+
+  struct sysinfo si;
+  si.freemem = freemem_bytes();
+  si.nproc   = unused_proc_count();  
+
+  if(copyout(myproc()->pagetable, uaddr, (char*)&si, sizeof(si)) < 0)
+    return -1;
   return 0;
 }

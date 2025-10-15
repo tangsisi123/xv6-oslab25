@@ -89,6 +89,35 @@ extern uint64 sys_wait(void);
 extern uint64 sys_write(void);
 extern uint64 sys_uptime(void);
 extern uint64 sys_rename(void);
+extern uint64 sys_trace(void); 
+extern uint64 sys_sysinfo(void);
+
+static char *syscall_names[] = {
+  [SYS_fork]   "fork",
+  [SYS_exit]   "exit",
+  [SYS_wait]   "wait",
+  [SYS_pipe]   "pipe",
+  [SYS_read]   "read",
+  [SYS_kill]   "kill",
+  [SYS_exec]   "exec",
+  [SYS_fstat]  "fstat",
+  [SYS_chdir]  "chdir",
+  [SYS_dup]    "dup",
+  [SYS_getpid] "getpid",
+  [SYS_sbrk]   "sbrk",
+  [SYS_sleep]  "sleep",
+  [SYS_uptime] "uptime",
+  [SYS_open]   "open",
+  [SYS_write]  "write",
+  [SYS_mknod]  "mknod",
+  [SYS_unlink] "unlink",
+  [SYS_link]   "link",
+  [SYS_mkdir]  "mkdir",
+  [SYS_close]  "close",
+  [SYS_trace]  "trace",
+  [SYS_sysinfo] "sysinfo",
+};
+
 
 static uint64 (*syscalls[])(void) = {
     [SYS_fork] = sys_fork,   [SYS_exit] = sys_exit,     [SYS_wait] = sys_wait,     [SYS_pipe] = sys_pipe,
@@ -96,18 +125,37 @@ static uint64 (*syscalls[])(void) = {
     [SYS_chdir] = sys_chdir, [SYS_dup] = sys_dup,       [SYS_getpid] = sys_getpid, [SYS_sbrk] = sys_sbrk,
     [SYS_sleep] = sys_sleep, [SYS_uptime] = sys_uptime, [SYS_open] = sys_open,     [SYS_write] = sys_write,
     [SYS_mknod] = sys_mknod, [SYS_unlink] = sys_unlink, [SYS_link] = sys_link,     [SYS_mkdir] = sys_mkdir,
-    [SYS_close] = sys_close,
+    [SYS_close] = sys_close, [SYS_trace] = sys_trace,   [SYS_sysinfo] = sys_sysinfo,
+
 };
 
-void syscall(void) {
-  int num;
-  struct proc *p = myproc();
 
-  num = p->trapframe->a7;
-  if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {
-    p->trapframe->a0 = syscalls[num]();
-  } else {
+void
+syscall(void)
+{
+  struct proc *p = myproc();
+  int num = p->trapframe->a7;
+
+  if(num > 0 && num < NELEM(syscalls) && syscalls[num]){
+
+    uint64 a0_saved = argraw(0);
+
+    uint64 r = syscalls[num]();        // 执行真实系统调用
+    p->trapframe->a0 = r;              // 设置返回值
+
+    // 调用后再决定是否打印
+    if(p->mask & (1 << num)){
+      char *nm = 0;
+      if(num < NELEM(syscall_names))
+        nm = syscall_names[num];
+      if(nm){
+        printf("%d: sys_%s(%d) -> %d\n",
+               p->pid, nm, (int)a0_saved, (int)r);  
+      }
+    }
+  }else{
     printf("%d %s: unknown sys call %d\n", p->pid, p->name, num);
     p->trapframe->a0 = -1;
   }
 }
+
