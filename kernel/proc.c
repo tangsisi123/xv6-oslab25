@@ -20,6 +20,10 @@ static void wakeup1(struct proc *chan);
 static void freeproc(struct proc *p);
 void update_state(struct proc *p, enum procstate newstate);
 
+#define TARGET_LAT   100   
+#define MIN_GRAN     5     
+
+
 extern char trampoline[];  // trampoline.S
 
 // initialize the proc table at boot time.
@@ -69,7 +73,6 @@ struct proc *myproc(void) {
 
 int allocpid() {
   int pid;
-
   acquire(&pid_lock);
   pid = nextpid;
   nextpid = nextpid + 1;
@@ -103,6 +106,15 @@ found:
     release(&p->lock);
     return 0;
   }
+
+  p->ticks_running = p->ticks_runnable = p->ticks_sleeping = 0;
+  p->last_tick = now_ticks();
+  p->last_state_snapshot = UNUSED; 
+  
+  p->nice = 3;                 
+  p->vruntime = 0;
+  p->timeslice = 0;
+  p->slice_remain = 0;
 
   // An empty user page table.
   p->pagetable = proc_pagetable(p);
@@ -201,8 +213,7 @@ void userinit(void) {
   safestrcpy(p->name, "initcode", sizeof(p->name));
   p->cwd = namei("/");
 
-  p->state = RUNNABLE;
-
+  update_state(p, RUNNABLE);
   release(&p->lock);
 }
 
@@ -260,9 +271,11 @@ int fork(void) {
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
+  
+  np->vruntime = p->vruntime; //add
+  np->nice = p->nice;
 
-  np->state = RUNNABLE;
-
+  update_state(np, RUNNABLE);
   release(&np->lock);
 
   return pid;
@@ -346,7 +359,7 @@ void exit(int status) {
   wakeup1(original_parent);
 
   p->xstate = status;
-  p->state = ZOMBIE;
+  update_state(p, ZOMBIE); 
 
   release(&original_parent->lock);
 
@@ -413,40 +426,62 @@ int wait(uint64 addr) {
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+
 void scheduler(void) {
-  struct proc *p;
   struct cpu *c = mycpu();
-
   c->proc = 0;
+
   for (;;) {
-    // Avoid deadlock by ensuring that devices can interrupt.
     intr_on();
+    struct proc *best = 0;
+    uint64 best_v = (uint64)-1;
+    int sum_w = 0;
 
-    int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
+    // 找 vruntime 最小的 RUNNABLE 进程
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-
-        found = 1;
+        int w = 1024 / p->nice;
+        sum_w += w;
+        if (p->vruntime < best_v) {
+          best_v = p->vruntime;
+          best = p;
+        }
       }
-      release(&p->lock);
     }
-    if (found == 0) {
-      intr_on();
+
+    if (best == 0) {
       asm volatile("wfi");
+      continue;
     }
+
+    acquire(&best->lock);
+    if (best->state != RUNNABLE) {
+      release(&best->lock);
+      continue;
+    }
+
+    // 根据权重分配时间片
+    int w_best = 1024 / best->nice;
+    int slice = (sum_w > 0) ? (TARGET_LAT * w_best / sum_w) : TARGET_LAT;
+    if (slice < MIN_GRAN)
+      slice = MIN_GRAN;
+    best->timeslice = slice;
+    best->slice_remain = slice;
+
+    update_state(best, RUNNING);
+    c->proc = best;
+    swtch(&c->context, &best->context);
+    c->proc = 0;
+
+    if (best->state == RUNNING) {
+      best->state = RUNNABLE;
+      best->last_tick = ticks;
+    }
+
+    release(&best->lock);
   }
 }
+
 
 // Switch to scheduler.  Must hold only p->lock
 // and have changed proc->state. Saves and restores
@@ -473,10 +508,12 @@ void sched(void) {
 void yield(void) {
   struct proc *p = myproc();
   acquire(&p->lock);
-  p->state = RUNNABLE;
+  update_state(p, RUNNABLE);   // 先把 RUNNING→RUNNABLE 这段时间记账 & vruntime 增长
   sched();
   release(&p->lock);
 }
+
+
 
 // A fork child's very first scheduling by scheduler()
 // will swtch to forkret.
@@ -515,7 +552,7 @@ void sleep(void *chan, struct spinlock *lk) {
 
   // Go to sleep.
   p->chan = chan;
-  p->state = SLEEPING;
+  update_state(p, SLEEPING); 
 
   sched();
 
@@ -532,12 +569,22 @@ void sleep(void *chan, struct spinlock *lk) {
 // Wake up all processes sleeping on chan.
 // Must be called without any p->lock.
 void wakeup(void *chan) {
-  struct proc *p;
+  uint64 min_v = (uint64)-1;
 
-  for (p = proc; p < &proc[NPROC]; p++) {
+  // 第一次遍历找出当前所有 RUNNABLE 进程的最小 vruntime
+  for (struct proc *q = proc; q < &proc[NPROC]; q++) {
+    if (q->state == RUNNABLE && q->vruntime < min_v)
+      min_v = q->vruntime;
+  }
+
+  // 第二次遍历唤醒匹配 chan 的进程
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if (p->state == SLEEPING && p->chan == chan) {
-      p->state = RUNNABLE;
+    if ((p->state == SLEEPING && p->chan == chan) || (p->state == SLEEPING && p->chan == p)) {
+      // 防止唤醒后饿死
+      if (min_v != (uint64)-1 && p->vruntime < min_v)
+        p->vruntime = min_v;
+      update_state(p, RUNNABLE);
     }
     release(&p->lock);
   }
@@ -548,7 +595,7 @@ void wakeup(void *chan) {
 static void wakeup1(struct proc *p) {
   if (!holding(&p->lock)) panic("wakeup1");
   if (p->chan == p && p->state == SLEEPING) {
-    p->state = RUNNABLE;
+    update_state(p, RUNNABLE);
   }
 }
 
@@ -564,7 +611,7 @@ int kill(int pid) {
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
-        p->state = RUNNABLE;
+        update_state(p, RUNNABLE);
       }
       release(&p->lock);
       return 0;
@@ -621,7 +668,48 @@ void procdump(void) {
   }
 }
 
+extern uint ticks;
+//extern struct spinlock tickslock;
+
+uint now_ticks(void) {
+  //acquire(&tickslock);
+  //uint t = ticks;
+  //release(&tickslock);
+  //return t;
+  return ticks;
+}
+
+// you must hold p->lock to call this function
+// you must hold p->lock to call this function
 // you must hold p->lock to call this function
 void update_state(struct proc *p, enum procstate newstate) {
-  // TODO
+  // 不要在持有 p->lock 时再拿 tickslock
+  push_off();                 // 关本地中断，保证读取 ticks 的原子性
+  uint now = ticks;
+  pop_off();
+
+  uint delta = 0;
+  if (p->last_tick && now >= p->last_tick)
+    delta = now - p->last_tick;
+
+  switch (p->state) {
+  case RUNNABLE:
+    p->ticks_runnable += delta;
+    break;
+  case RUNNING:
+    p->ticks_running += delta;
+    if (delta) p->vruntime += (uint64)delta * (uint64)p->nice;
+    break;
+  case SLEEPING:
+    p->ticks_sleeping += delta;
+    break;
+  default:
+    break;
+  }
+
+  p->last_tick = now;
+  p->state = newstate;
+  p->last_state_snapshot = newstate;
 }
+
+

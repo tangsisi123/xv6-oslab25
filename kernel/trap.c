@@ -28,33 +28,42 @@ void trapinithart(void) { w_stvec((uint64)kernelvec); }
 void usertrap(void) {
   int which_dev = 0;
 
-  if ((r_sstatus() & SSTATUS_SPP) != 0) panic("usertrap: not from user mode");
+  if ((r_sstatus() & SSTATUS_SPP) != 0)
+    panic("usertrap: not from user mode");
 
-  // send interrupts and exceptions to kerneltrap(),
-  // since we're now in the kernel.
+  // 进入内核，把 stvec 指到 kernelvec
   w_stvec((uint64)kernelvec);
 
   struct proc *p = myproc();
 
-  // save user program counter.
+  // 保存用户态返回地址
   p->trapframe->epc = r_sepc();
 
   if (r_scause() == 8) {
     // system call
-
     if (p->killed) exit(-1);
 
-    // sepc points to the ecall instruction,
-    // but we want to return to the next instruction.
+    // 跳过 ecall 指令
     p->trapframe->epc += 4;
 
-    // an interrupt will change sstatus &c registers,
-    // so don't enable until done with those registers.
-    intr_on();
-
+    intr_on();     // 开中断再进入 syscall
     syscall();
+
   } else if ((which_dev = devintr()) != 0) {
-    // ok
+    // 设备中断
+    if (which_dev == 2) {          // TIMER 中断
+      if (p && p->state == RUNNING) {
+        mycpu()->user_ticks++;
+
+        if (p->slice_remain > 0)
+          p->slice_remain--;
+
+        if (p->slice_remain <= 0) {
+          // 时间片用完，主动让出
+          yield();
+        }
+      }
+    }
   } else {
     printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
     printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
@@ -63,11 +72,9 @@ void usertrap(void) {
 
   if (p->killed) exit(-1);
 
-  // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2) yield();
-
-  usertrapret();
+  usertrapret();   // 返回用户态
 }
+
 
 //
 // return to user space
@@ -130,7 +137,20 @@ void kerneltrap() {
   }
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0 && myproc()->state == RUNNING) yield();
+  if (which_dev == 2) { // timer
+    struct proc *p = myproc();
+    if (p && p->state == RUNNING) {
+      mycpu()->user_ticks++;
+
+      // 内核态一样要消耗时间片，片用尽就抢占
+      if (p->slice_remain > 0) {
+        p->slice_remain--;
+        if (p->slice_remain == 0) {
+          yield(); 
+        }
+      }
+    }
+  }
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -150,13 +170,11 @@ void clockintr() {
 // returns 2 if timer interrupt,
 // 1 if other device,
 // 0 if not recognized.
-int devintr() {
+int devintr(void) {
   uint64 scause = r_scause();
 
   if ((scause & 0x8000000000000000L) && (scause & 0xff) == 9) {
-    // this is a supervisor external interrupt, via PLIC.
-
-    // irq indicates which device interrupted.
+    // supervisor external interrupt via PLIC
     int irq = plic_claim();
 
     if (irq == UART0_IRQ) {
@@ -167,26 +185,21 @@ int devintr() {
       printf("unexpected interrupt irq=%d\n", irq);
     }
 
-    // the PLIC allows each device to raise at most one
-    // interrupt at a time; tell the PLIC the device is
-    // now allowed to interrupt again.
     if (irq) plic_complete(irq);
-
-    return 1;
-  } else if (scause == 0x8000000000000001L) {
-    // software interrupt from a machine-mode timer interrupt,
-    // forwarded by timervec in kernelvec.S.
-
+    return 1;  // external device
+  }
+  else if (scause == 0x8000000000000001L) {
+    // software interrupt from machine timer (timervec in kernelvec.S)
+    // 只有 CPU0 维护全局时钟
     if (cpuid() == 0) {
       clockintr();
     }
-
-    // acknowledge the software interrupt by clearing
-    // the SSIP bit in sip.
+    // ack software interrupt
     w_sip(r_sip() & ~2);
-
-    return 2;
-  } else {
+    return 2;  // timer
+  }
+  else {
     return 0;
   }
 }
+

@@ -30,9 +30,12 @@ struct cpu {
   struct context context;     // swtch() here to enter scheduler().
   int noff;                   // Depth of push_off() nesting.
   int intena;                 // Were interrupts enabled before push_off()?
+  uint user_ticks;    //add
 };
 
 extern struct cpu cpus[NCPU];
+
+
 
 // per-process data for the trap handling code in trampoline.S.
 // sits in a page by itself just under the trampoline page in the
@@ -88,6 +91,11 @@ struct trapframe {
 
 enum procstate { UNUSED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+
+// CFS parameters
+#define TARGET_LAT  100     
+#define MIN_GRAN    5      
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -112,4 +120,20 @@ struct proc {
 
   // add more here if needed, 
   // e.g. running time, ..., vruntime, nice ...
+  uint ticks_running;    // RUNNING 
+  uint ticks_runnable;   // RUNNABLE 
+  uint ticks_sleeping;   // SLEEPING 
+  uint last_tick;        // 上一次状态切换时的 ticks
+  enum procstate last_state_snapshot; // 记录上次采样时的状态
+  
+  int nice;                   
+  uint64 vruntime;            // CFS 虚拟运行时间 
+  int timeslice;              // 本轮分配到的时间片
+  int slice_remain;           // 剩余时间片
+
+
 };
+
+extern struct proc proc[NPROC];
+uint now_ticks(void);
+void update_state(struct proc *p, enum procstate newstate);

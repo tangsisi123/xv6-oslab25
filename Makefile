@@ -164,7 +164,7 @@ UPROGS=\
 	$U/_zombie\
 	$U/_waittest\
 	$U/_exittest\
-	$U/_stat \
+	$U/_stat\
 	$U/_schedtest\
 
 ifeq ($(LAB),trap)
