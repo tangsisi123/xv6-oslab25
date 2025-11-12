@@ -18,9 +18,11 @@ extern char trampoline[];  // trampoline.S
 /*
  * create a direct-map page table for the kernel.
  */
-void kvminit() {
-  kernel_pagetable = (pagetable_t)kalloc();
-  memset(kernel_pagetable, 0, PGSIZE);
+void
+kvminit()
+{
+  kernel_pagetable = (pagetable_t) kalloc();	
+  memset(kernel_pagetable, 0, PGSIZE);	
 
   // uart registers
   kvmmap(UART0, UART0, PGSIZE, PTE_R | PTE_W);
@@ -35,18 +37,17 @@ void kvminit() {
   kvmmap(PLIC, PLIC, 0x400000, PTE_R | PTE_W);
 
   // map kernel text executable and read-only.
-  kvmmap(KERNBASE, KERNBASE, (uint64)etext - KERNBASE, PTE_R | PTE_X);
+  kvmmap(KERNBASE, KERNBASE, (uint64)etext-KERNBASE, PTE_R | PTE_X);
 
   // map kernel data and the physical RAM we'll make use of.
-  kvmmap((uint64)etext, (uint64)etext, PHYSTOP - (uint64)etext, PTE_R | PTE_W);
+  kvmmap((uint64)etext, (uint64)etext, PHYSTOP-(uint64)etext, PTE_R | PTE_W);
 
   // map the trampoline for trap entry/exit to
   // the highest virtual address in the kernel.
   kvmmap(TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
 }
 
-// Switch h/w page table register to the kernel's page table,
-// and enable paging.
+
 void kvminithart() {
   w_satp(MAKE_SATP(kernel_pagetable));
   sfence_vma();
@@ -316,21 +317,7 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
-  uint64 n, va0, pa0;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > len) n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
-  }
-  return 0;
+  return copyin_new(pagetable, dst, srcva, len); 
 }
 
 // Copy a null-terminated string from user to kernel.
@@ -338,44 +325,174 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
 // until a '\0', or max.
 // Return 0 on success, -1 on error.
 int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
-  uint64 n, va0, pa0;
-  int got_null = 0;
-
-  while (got_null == 0 && max > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > max) n = max;
-
-    char *p = (char *)(pa0 + (srcva - va0));
-    while (n > 0) {
-      if (*p == '\0') {
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
-      }
-      --n;
-      --max;
-      p++;
-      dst++;
-    }
-
-    srcva = va0 + PGSIZE;
-  }
-  if (got_null) {
-    return 0;
-  } else {
-    return -1;
-  }
+  return copyinstr_new(pagetable, dst, srcva, max);
 }
 
 // check if use global kpgtbl or not
 int test_pagetable() {
   uint64 satp = r_satp();
   uint64 gsatp = MAKE_SATP(kernel_pagetable);
+  
   printf("test_pagetable: %d\n", satp != gsatp);
   return satp != gsatp;
 }
+  
+  
+  
+// 追加
+void print_pgtbl(pagetable_t pgtbl, int depth, long virt) {
+  virt <<= 9; // 拿到上一层的虚拟地址
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pgtbl[i]; 
+    if (pte & PTE_V) { // 如果pte有效
+      uint64 pa = PTE2PA(pte); // 求出pa
+      char prefix[16] = "||";
+      int str_end = 2;
+      for (int j = depth; j > 0; j--) {
+        prefix[str_end] = ' ';
+        prefix[str_end + 1] = '|';
+        prefix[str_end + 2] = '|';
+        str_end += 3;
+      }
+      printf(prefix);
+      if (depth == 2) {
+        printf("idx: %d: va: %p -> pa: %p, flags: ", i, 
+((virt + i) << 12), pa);
+      }
+      else {
+        printf("idx: %d: pa: %p, flags: ", i, pa);
+      }
+      
+      long BIT_MACRO[4] = {PTE_R, PTE_W, PTE_X, PTE_U};
+      char symbol[][4] = {"r", "w", "x", "u"};
+      for (int i = 0; i < 4; i++) {
+        if ((pte & BIT_MACRO[i]) != 0) {
+          printf("%s", symbol[i]);
+        }
+        else {
+          printf("-");
+        }
+      }
+      printf("\n");
+      if ((pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+        print_pgtbl((pagetable_t)pa, depth + 1, virt + i);
+      }
+    }
+  }
+}
+
+
+void vmprint(pagetable_t pgtbl) {
+  printf("page table %p\n", pgtbl);
+  print_pgtbl(pgtbl, 0, 0L);
+}
+
+
+
+pagetable_t kvminit_for_each_process() {
+  pagetable_t k_pagetable = (pagetable_t)kalloc();
+  memset(k_pagetable, 0, PGSIZE);
+  kvmmap_for_each_process(k_pagetable, UART0, UART0, PGSIZE, PTE_R | PTE_W);
+  kvmmap_for_each_process(k_pagetable, VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W);
+  // 不映射CLINT
+  // PLIC
+  kvmmap_for_each_process(k_pagetable, PLIC, PLIC, 0x400000, PTE_R | PTE_W);
+  kvmmap_for_each_process(k_pagetable, KERNBASE, KERNBASE, (uint64)etext - KERNBASE, PTE_R | PTE_X);
+  kvmmap_for_each_process(k_pagetable, (uint64)etext, (uint64)etext, PHYSTOP - (uint64)etext, PTE_R | PTE_W);
+  kvmmap_for_each_process(k_pagetable, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+  return k_pagetable;
+}
+
+
+void kvmmap_for_each_process(pagetable_t k_pagetable, uint64 va, uint64 pa, uint64 sz, int perm) {
+  if (mappages(k_pagetable, va, sz, pa, perm) != 0) {
+    panic("kvmmap");
+  }
+}
+
+void kvminithart_for_each_process(pagetable_t k_pagetable) {
+  w_satp(MAKE_SATP(k_pagetable));
+  sfence_vma();
+}
+
+void free_pagetable_except_for_leaf(pagetable_t pagetable) {
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pagetable[i]; // 获取当前页表pte
+    if ((pte & PTE_V) && (pte & (PTE_R|PTE_W|PTE_X)) == 0) {
+      uint64 pa = PTE2PA(pte);
+      free_pagetable_except_for_leaf((pagetable_t)pa);
+      pagetable[i] = 0;
+    }
+    pagetable[i] = 0;
+    // 对于叶子页表不能释放物理页
+  }
+  // 释放物理内存
+  kfree((void*)pagetable);
+}
+
+
+int kpt_map_one(pagetable_t kp, uint64 va, uint64 pa, uint64 perm)
+{
+  return mappages(kp, va, PGSIZE, pa, perm);
+}
+
+
+void
+kpt_freewalk(pagetable_t pagetable)
+{
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+    if((pte & PTE_V) == 0) continue;
+
+    uint64 pa = PTE2PA(pte);
+    uint64 flags = PTE_FLAGS(pte);
+    int is_leaf = (flags & (PTE_R|PTE_W|PTE_X)) != 0;
+
+    if(is_leaf){
+      pagetable[i] = 0;
+    }else{
+      // 递归释放下一层页表页
+      kpt_freewalk((pagetable_t)pa);
+      pagetable[i] = 0;
+    }
+  }
+  kfree((void*)pagetable);
+}
+
+int sync_pagetable(pagetable_t old, pagetable_t new, uint64 sz, uint64 sz_n) {
+  pte_t* pte;
+  uint64 pa, i;
+  uint flags;
+  sz = PGROUNDUP(sz);
+  for (i = sz; i < sz_n; i += PGSIZE) {
+    if ((pte = walk(old, i, 0)) == 0) {
+      panic("sync_pagetable:pte should exist");
+    }
+    if ((*pte & PTE_V) == 0) {
+        panic("sync_pagetable:page not present");
+    }
+    pa = PTE2PA(*pte);
+    flags = PTE_FLAGS(*pte) & (~PTE_U); // 对第四位为1的掩码取反
+    if (mappages(new, i, PGSIZE, (uint64)pa, flags) != 0) { // 创建页表项
+      // 移除映射
+      goto err;
+    }
+  }
+  return 0;
+
+err:
+  uvmunmap(new, 0, i / PGSIZE, 0);
+  return -1;
+}
+
+uint64 uvmdealloc_u_in_k(pagetable_t pagetable, uint64 oldsz, uint64 newsz) {
+  if (newsz >= oldsz) return oldsz;
+  if (PGROUNDUP(newsz) < PGROUNDUP(oldsz)) {
+    int npages = (PGROUNDUP(oldsz) - PGROUNDUP(newsz)) / PGSIZE;
+    uvmunmap(pagetable, PGROUNDUP(newsz), npages, 0); // 释放物理内存会报错
+  }
+  return newsz;
+}
+
+
+

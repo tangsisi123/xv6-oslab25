@@ -119,6 +119,22 @@ void kerneltrap() {
   uint64 sepc = r_sepc();
   uint64 sstatus = r_sstatus();
   uint64 scause = r_scause();
+  
+  // ★ 护栏：确保中断总在正确的内核页表下执行
+  struct cpu *c = mycpu();
+  if(c->proc == 0){
+    // 调度器环境：必须是全局内核页表
+    if(r_satp() != MAKE_SATP(kernel_pagetable)){
+      w_satp(MAKE_SATP(kernel_pagetable));
+      sfence_vma();
+    }
+  }else{
+    // 进程环境：必须是该进程的内核页表
+    if(r_satp() != MAKE_SATP(c->proc->k_pagetable)){
+      w_satp(MAKE_SATP(c->proc->k_pagetable));
+      sfence_vma();
+    }
+  }
 
   if ((sstatus & SSTATUS_SPP) == 0) panic("kerneltrap: not from supervisor mode");
   if (intr_get() != 0) panic("kerneltrap: interrupts enabled");

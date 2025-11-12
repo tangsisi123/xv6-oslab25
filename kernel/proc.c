@@ -37,6 +37,7 @@ void procinit(void) {
     uint64 va = KSTACK((int)(p - proc));
     kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
     p->kstack = va;
+    p->kstack_pa = (uint64)pa;   // 记录物理地址
   }
   kvminithart();
 }
@@ -102,7 +103,16 @@ found:
     release(&p->lock);
     return 0;
   }
+  
+  p->k_pagetable = kvminit_for_each_process();
+  if (p->k_pagetable == 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
 
+  kvmmap_for_each_process(p->k_pagetable, p->kstack, p->kstack_pa, PGSIZE, PTE_R | PTE_W);
+  
   // An empty user page table.
   p->pagetable = proc_pagetable(p);
   if (p->pagetable == 0) {
@@ -110,6 +120,7 @@ found:
     release(&p->lock);
     return 0;
   }
+
 
   // Set up new context to start executing at forkret,
   // which returns to user space.
@@ -128,6 +139,10 @@ static void freeproc(struct proc *p) {
   p->trapframe = 0;
   if (p->pagetable) proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
+  if (p->k_pagetable) {
+    free_pagetable_except_for_leaf(p->k_pagetable);
+  }
+
   p->sz = 0;
   p->pid = 0;
   p->parent = 0;
@@ -196,6 +211,8 @@ void userinit(void) {
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
   p->trapframe->sp = PGSIZE;  // user stack pointer
+  
+  sync_pagetable(p->pagetable, p->k_pagetable, 0, p->sz);
 
   safestrcpy(p->name, "initcode", sizeof(p->name));
   p->cwd = namei("/");
@@ -216,8 +233,10 @@ int growproc(int n) {
     if ((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
       return -1;
     }
+    sync_pagetable(p->pagetable, p->k_pagetable, p->sz, p->sz + n);
   } else if (n < 0) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
+    uvmdealloc_u_in_k(p->k_pagetable, p->sz, p->sz + n);
   }
   p->sz = sz;
   return 0;
@@ -247,6 +266,12 @@ int fork(void) {
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
+  
+  // 覆盖掉父进程拷来的内核字段，改成子进程自己的 
+  np->trapframe->kernel_satp   = MAKE_SATP(np->k_pagetable);
+  np->trapframe->kernel_sp     = np->kstack + PGSIZE;
+  np->trapframe->kernel_trap   = (uint64)kerneltrap;
+  np->trapframe->kernel_hartid = r_tp();
 
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
@@ -261,6 +286,7 @@ int fork(void) {
   pid = np->pid;
 
   np->state = RUNNABLE;
+  sync_pagetable(np->pagetable, np->k_pagetable, 0, np->sz);
 
   release(&np->lock);
 
@@ -412,42 +438,32 @@ int wait(uint64 addr) {
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
-void scheduler(void) {
+void
+scheduler(void)
+{
   struct proc *p;
   struct cpu *c = mycpu();
-
   c->proc = 0;
-  for (;;) {
-    // Avoid deadlock by ensuring that devices can interrupt.
-    intr_on();
 
-    int found = 0;
+  for (;;) {
+    intr_off();
+    //int found = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        kvminithart_for_each_process(p->k_pagetable);
         swtch(&c->context, &p->context);
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
         c->proc = 0;
-
-        found = 1;
+        kvminithart();
+        //found = 1;
       }
       release(&p->lock);
     }
-#if !defined(LAB_FS)
-    if (found == 0) {
-      intr_on();
-      asm volatile("wfi");
-    }
-#else
-    ;
-#endif
+
+    intr_on();
   }
 }
 
@@ -468,6 +484,10 @@ void sched(void) {
   if (intr_get()) panic("sched interruptible");
 
   intena = mycpu()->intena;
+  
+  w_satp(MAKE_SATP(kernel_pagetable));
+  sfence_vma();
+
   swtch(&p->context, &mycpu()->context);
   mycpu()->intena = intena;
 }

@@ -155,6 +155,7 @@ void            trapinit(void);
 void            trapinithart(void);
 extern struct spinlock tickslock;
 void            usertrapret(void);
+void            kerneltrap(void);
 
 // uart.c
 void            uartinit(void);
@@ -185,6 +186,19 @@ int             copyout(pagetable_t, uint64, char *, uint64);
 int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             test_pagetable();
+void            vmprint(pagetable_t pagetable);
+
+pagetable_t     kvminit_for_each_process(void);
+void            kvmmap_for_each_process(pagetable_t, uint64, uint64, uint64, int);
+void            kvminithart_for_each_process(pagetable_t);
+void            free_pagetable_except_for_leaf(pagetable_t);
+extern pagetable_t kernel_pagetable;
+int             sync_pagetable(pagetable_t, pagetable_t, uint64, uint64);
+int             copyin_new(pagetable_t, char*, uint64, uint64);
+int             copyinstr_new(pagetable_t, char*, uint64, uint64);
+uint64          uvmdealloc_u_in_k(pagetable_t, uint64, uint64);
+
+
 
 // plic.c
 void            plicinit(void);
