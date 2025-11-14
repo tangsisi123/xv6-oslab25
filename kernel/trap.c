@@ -120,7 +120,6 @@ void kerneltrap() {
   uint64 sstatus = r_sstatus();
   uint64 scause = r_scause();
   
-  // ★ 护栏：确保中断总在正确的内核页表下执行
   struct cpu *c = mycpu();
   if(c->proc == 0){
     // 调度器环境：必须是全局内核页表
