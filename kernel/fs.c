@@ -400,6 +400,51 @@ bmap(struct inode *ip, uint bn)
     brelse(bp);
     return addr;
   }
+  // 减去 singly-indirect 区
+  bn -= NINDIRECT;
+
+  //  doubly-indirect
+  if (bn < NINDIRECT * NINDIRECT) {
+    // 若 double-indirect 块不存在，先分配
+    if (ip->addrs[NDIRECT+1] == 0) {
+      ip->addrs[NDIRECT+1] = balloc(ip->dev);
+    }
+
+    // 读 double-indirect 块
+    bp = bread(ip->dev, ip->addrs[NDIRECT+1]);
+    uint *dindirect = (uint*)bp->data;
+
+    uint i1 = bn / NINDIRECT;
+    uint i2 = bn % NINDIRECT;
+
+    //  若第 i1 个 singly-indirect 块不存在，分配之
+    if (dindirect[i1] == 0) {
+      dindirect[i1] = balloc(ip->dev);
+
+      // 把新 indirect 块清零
+      struct buf *bp2 = bread(ip->dev, dindirect[i1]);
+      memset(bp2->data, 0, BSIZE);
+      log_write(bp2);
+      brelse(bp2);
+
+      log_write(bp);   // 把 dindirect 的更新写入日志
+    }
+
+    // 读第 i1 个 singly-indirect 块
+    struct buf *bp2 = bread(ip->dev, dindirect[i1]);
+    uint *a = (uint*)bp2->data;
+
+    // 在其中索引 i2 对应的数据块
+    if (a[i2] == 0) {
+      a[i2] = balloc(ip->dev);
+      log_write(bp2);
+    }
+
+    uint addr = a[i2];
+    brelse(bp2);
+    brelse(bp);
+    return addr;
+  }
 
   panic("bmap: out of range");
 }
@@ -430,6 +475,35 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+  // free doubly-indirect blocks
+  if (ip->addrs[NDIRECT+1]) {
+    struct buf *bp = bread(ip->dev, ip->addrs[NDIRECT+1]);
+    uint *dindirect = (uint*)bp->data;
+
+    for (int i1 = 0; i1 < NINDIRECT; i1++) {
+      if (dindirect[i1]) {
+        // 读第 i1 个 singly-indirect 块
+        struct buf *bp2 = bread(ip->dev, dindirect[i1]);
+        uint *a = (uint*)bp2->data;
+
+        // 释放其中的所有 data block
+        for (int i2 = 0; i2 < NINDIRECT; i2++) {
+          if (a[i2]) {
+            bfree(ip->dev, a[i2]);
+          }
+        }
+
+        brelse(bp2);
+        // 释放这个 singly-indirect 块自身
+        bfree(ip->dev, dindirect[i1]);
+      }
+    }
+
+    brelse(bp);
+    // 释放 double-indirect 块自身
+    bfree(ip->dev, ip->addrs[NDIRECT+1]);
+    ip->addrs[NDIRECT+1] = 0;
   }
 
   ip->size = 0;

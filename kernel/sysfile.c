@@ -309,6 +309,41 @@ sys_open(void)
       return -1;
     }
     ilock(ip);
+    // 如果是符号链接，并且没有设置 O_NOFOLLOW，就递归跟随
+    if(ip->type == T_SYMLINK && !(omode & O_NOFOLLOW)){
+      int depth = 0;
+
+      while(ip->type == T_SYMLINK){
+        char target[MAXPATH];
+        int r;
+
+        if(depth++ >= 10){   // 防止循环 symlink
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+
+        // 读取 symlink 文件里存的目标路径字符串
+        r = readi(ip, 0, (uint64)target, 0, sizeof(target) - 1);
+        if(r < 0){
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+        target[r] = 0;   // 手动补 '\0'
+
+        // 释放当前这个 symlink inode
+        iunlockput(ip);
+
+        // 根据目标路径再找一次
+        if((ip = namei(target)) == 0){
+          end_op();
+          return -1;     // 目标不存在，open 失败
+        }
+        ilock(ip);
+        // 再回到 while，看新的 ip 是否还是 T_SYMLINK
+      }
+    }
     if(ip->type == T_DIR && omode != O_RDONLY){
       iunlockput(ip);
       end_op();
@@ -482,5 +517,39 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+uint64
+sys_symlink(void)
+{
+  char target[MAXPATH], path[MAXPATH];
+  struct inode *ip;
+  int len;
+
+  // 取参数
+  if(argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  len = strlen(target);
+  if(len >= MAXPATH)
+    return -1;   // 随便做个限制
+
+  begin_op();
+
+  if((ip = create(path, T_SYMLINK, 0, 0)) == 0){
+    end_op();
+    return -1;
+  }
+
+  // 把 target 字符串写进 inode 的数据区
+  if(writei(ip, 0, (uint64)target, 0, len) != len){
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+
+  iunlockput(ip);
+  end_op();
   return 0;
 }
